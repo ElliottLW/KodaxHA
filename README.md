@@ -29,6 +29,7 @@ published in its own repository.
 | HACS | Any recent version |
 | Camera | Kodak Smart Home camera (W101, W121, etc.) on your local network |
 | Network | HA and the camera must be on the same subnet |
+| HA configuration | `stream: {}` must be present in `configuration.yaml` — the stream integration is not enabled by default |
 
 ---
 
@@ -100,11 +101,15 @@ Kodak cameras stream H.264 video using a proprietary, AES-encrypted UDP protocol
 2. Starts a minimal RTSP server bound to `localhost` (port chosen automatically, no config needed)
 3. Opens a VLVL session, switches it to the camera's full-rate stream mode and acknowledges packets so the camera keeps streaming
 4. Decrypts each frame with the session key and forwards it as RTP/H.264
-5. HA's built-in stream component proxies the RTSP stream as HLS / WebRTC to the frontend
+5. HA's built-in stream component proxies the RTSP stream as HLS / WebRTC to the frontend — this requires the `stream` integration to be enabled in `configuration.yaml`:
+
+   ```yaml
+   stream: {}
+   ```
 
 See [CAMERA_API.md](CAMERA_API.md) for the full protocol.
 
-The result: **the Live View card "just works"** after adding the integration, as long as HA and the camera are on the same network.
+The result: **the Live View card "just works"** after adding the integration, as long as HA and the camera are on the same network and `stream: {}` is present in `configuration.yaml`.
 
 ### Snapshots (thumbnails)
 
@@ -199,6 +204,9 @@ In Homebridge, add a camera source pointed at the RTSP URL that HA logs on start
 
 **Camera shows offline / unavailable**
 → Confirm HA can reach the camera: `ping 192.168.1.100` from your HA host. Also check the camera hasn't changed IP — assign a DHCP reservation in your router for the camera's MAC address.
+
+**Live view stays blank / shows a placeholder**
+→ Ensure `stream: {}` is present in your `configuration.yaml` and restart Home Assistant — the stream integration is not enabled by default, and without it the HLS/WebRTC proxy never starts.
 
 **Lovelace card not appearing in card picker**
 → If HA is in YAML mode, manually add the resource to your `configuration.yaml`:
