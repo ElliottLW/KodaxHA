@@ -55,11 +55,6 @@ SPS_NALU: bytes = _ANNEX_B + _SPS_BODY
 PPS_NALU: bytes = _ANNEX_B + _PPS_BODY
 CODEC_EXTRADATA: bytes = SPS_NALU + PPS_NALU
 
-# Base64-encoded SPS/PPS without Annex B start code (for RTSP SDP)
-SPS_B64: str = "Z2QAKKzoBQBbkA=="
-PPS_B64: str = "aO48MA=="
-PROFILE_LEVEL_ID: str = "640028"
-
 # ── VLVL protocol constants ────────────────────────────────────────────────
 _VLVL_MAGIC = b"VLVL"
 _VLVL_HEADER_SIZE = 20
@@ -84,11 +79,24 @@ STREAM_MODE_FULL = 3       # ~8 fps keyframes + P-frames, plus audio
 _CRYPT_BLOCK = 16
 _CRYPT_STRIDE = 0x410      # one encrypted block per 1040 bytes of frame
 _KEY_RE = re.compile(r"key=([0-9a-fA-F]{32})")
-_PORT_RE = re.compile(r"port1=(\d+)")
+_PORT_RE = re.compile(r"port1=(-?\d+)")
+# Marker for the vendor cloud relay: when the camera cannot allocate a local
+# P2P session it still answers error=200 but returns port1=-1 and points the
+# client at its relay server instead.
+_RELAY_MARKER = "surl="
 
 _SESSION_TIMEOUT_S = 5.0     # seconds to wait for each UDP packet
 _FRAME_TIMEOUT_S = 10.0      # max seconds to wait for one complete frame
 _MAX_PACKETS_PER_FRAME = 300  # safety limit
+
+# Session responses carry the per-session decryption key.  Redact it before
+# anything reaches the log so key material never lands in HA's log files.
+_KEY_LOG_RE = re.compile(r"key=[0-9a-fA-F]{32}")
+
+
+def _log_safe_response(text: str) -> str:
+    """Session response with the decryption key redacted, for log output."""
+    return _KEY_LOG_RE.sub("key=<redacted>", text.strip())[:120]
 
 
 class VLVLFrameReceiver:
@@ -167,6 +175,28 @@ class VLVLFrameReceiver:
         self._key = bytes.fromhex(match.group(1))
         port_match = _PORT_RE.search(text)
         self._camera_port = int(port_match.group(1)) if port_match else 0
+
+        # The camera may answer error=200 yet refuse to allocate a local
+        # session: it then returns port1=-1 (or no port), a garbage ip, and
+        # the address of its cloud relay (surl=).  Video would never arrive
+        # on our socket, so treat this as a failure instead of waiting for
+        # packets that can never come.
+        if self._camera_port <= 0:
+            if _RELAY_MARKER in text:
+                _LOGGER.warning(
+                    "Camera refused a local VLVL session and offered its cloud "
+                    "relay instead (camera may be busy or its P2P stack is "
+                    "stuck); retrying later — %s",
+                    _log_safe_response(text),
+                )
+            else:
+                _LOGGER.warning(
+                    "VLVL session response has no usable camera port: %s",
+                    _log_safe_response(text),
+                )
+            sock.close()
+            self._sock = None
+            return False
 
         _LOGGER.debug(
             "VLVL session opened on UDP port %d (camera %s)",
