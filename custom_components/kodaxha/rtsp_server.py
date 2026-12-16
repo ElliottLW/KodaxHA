@@ -36,9 +36,6 @@ from typing import Any, Callable
 
 from .vlvl import (
     CODEC_EXTRADATA,
-    PPS_B64,
-    PROFILE_LEVEL_ID,
-    SPS_B64,
     VLVLFrameReceiver,
     get_camera_mac,
     is_keyframe,
@@ -261,8 +258,7 @@ class _RTSPClientHandler:
             "m=video 0 RTP/AVP 96\r\n"
             "a=control:trackID=0\r\n"
             "a=rtpmap:96 H264/90000\r\n"
-            f"a=fmtp:96 packetization-mode=1;profile-level-id={PROFILE_LEVEL_ID};"
-            f"sprop-parameter-sets={SPS_B64},{PPS_B64}\r\n"
+            "a=fmtp:96 packetization-mode=1\r\n"
         )
         body = sdp.encode()
         await self._send_response(

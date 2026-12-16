@@ -55,11 +55,6 @@ SPS_NALU: bytes = _ANNEX_B + _SPS_BODY
 PPS_NALU: bytes = _ANNEX_B + _PPS_BODY
 CODEC_EXTRADATA: bytes = SPS_NALU + PPS_NALU
 
-# Base64-encoded SPS/PPS without Annex B start code (for RTSP SDP)
-SPS_B64: str = "Z2QAKKzoBQBbkA=="
-PPS_B64: str = "aO48MA=="
-PROFILE_LEVEL_ID: str = "640028"
-
 # ── VLVL protocol constants ────────────────────────────────────────────────
 _VLVL_MAGIC = b"VLVL"
 _VLVL_HEADER_SIZE = 20
