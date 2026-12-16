@@ -52,6 +52,14 @@ _RTSP_SERVER_BIND_IP = "127.0.0.1"  # loopback only — HA accesses via localhos
 _MAX_CLIENTS_QUEUED = 2
 _IDLE_STOP_S = 30.0  # keep streaming this long after the last viewer leaves
 
+# Reconnect backoff for the VLVL session.  A camera that refuses sessions
+# (asleep, or its P2P stack stuck and offering only its cloud relay) must
+# not be hammered: every request can leave a lingering session on the
+# camera and make things worse.  The delay doubles on each failed attempt
+# up to the cap and resets whenever a session actually delivered video.
+_MIN_RECONNECT_DELAY_S = 2.0
+_MAX_RECONNECT_DELAY_S = 60.0
+
 # ── RTP helpers ────────────────────────────────────────────────────────────
 
 def _build_rtp_packet(
@@ -391,6 +399,10 @@ class KodaxRTSPServer:
         # a competing VLVL session.
         self._last_frame: bytes | None = None
         self._last_frame_at = 0.0
+        # Current reconnect backoff delay (seconds); persists across _stream_loop
+        # restarts so a stuck camera is not re-probed every time the HA stream
+        # worker reconnects.
+        self._reconnect_delay = _MIN_RECONNECT_DELAY_S
 
     @property
     def rtsp_url(self) -> str | None:
@@ -488,6 +500,7 @@ class KodaxRTSPServer:
 
     async def stop(self) -> None:
         """Cancel the broadcaster task, drain client queues, and close."""
+        self._reconnect_delay = _MIN_RECONNECT_DELAY_S
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
@@ -538,11 +551,15 @@ class KodaxRTSPServer:
 
         Opens a single VLVL session and fans every frame out to all
         per-client asyncio.Queue instances in self._client_queues.  When the
-        session ends (timeout or error) it waits briefly then reopens.  Runs
+        session ends (timeout or error) it waits then reopens.  Runs
         while there are viewers; cancelled by _stop_if_idle() or stop().
-        """
-        _RECONNECT_DELAY_S = 2.0
 
+        Failed attempts back off exponentially (self._reconnect_delay):
+        a camera that refuses sessions must not be probed every couple of
+        seconds — each request can leave a lingering session on the camera
+        and worsen the situation.  The delay resets as soon as a session
+        actually delivers video.
+        """
         while True:
             rx = VLVLFrameReceiver(
                 self._camera_ip,
@@ -555,14 +572,21 @@ class KodaxRTSPServer:
                 rx.close()
                 return
             if not opened:
+                # Camera refused the session (asleep, or its P2P stack is
+                # stuck): wait it out with exponential backoff.
                 try:
-                    await asyncio.sleep(_RECONNECT_DELAY_S)
+                    await asyncio.sleep(self._reconnect_delay)
                 except asyncio.CancelledError:
                     return
+                self._reconnect_delay = min(
+                    self._reconnect_delay * 2, _MAX_RECONNECT_DELAY_S
+                )
                 continue
 
+            frames_received = 0
             try:
                 async for frame, capture_ms in rx.frame_stream(with_timestamps=True):
+                    frames_received += 1
                     key = is_keyframe(frame)
                     if key:
                         self._last_frame = frame  # thumbnails need a keyframe
@@ -592,8 +616,15 @@ class KodaxRTSPServer:
             finally:
                 rx.close()
 
-            # Brief cooldown before reconnecting.
+            # A session that delivered video gets a brief cooldown; one that
+            # never delivered anything backs off exponentially.
+            if frames_received:
+                self._reconnect_delay = _MIN_RECONNECT_DELAY_S
             try:
-                await asyncio.sleep(_RECONNECT_DELAY_S)
+                await asyncio.sleep(self._reconnect_delay)
             except asyncio.CancelledError:
                 return
+            if not frames_received:
+                self._reconnect_delay = min(
+                    self._reconnect_delay * 2, _MAX_RECONNECT_DELAY_S
+                )
