@@ -153,6 +153,10 @@ class KodaxHACamera(CoordinatorEntity[KodaxHACoordinator], Camera):
         if await self._rtsp_server.start(session):
             self._server_started = True
             self.coordinator.bridge = self._rtsp_server  # pan/tilt uses it
+            # HA only looks for WebRTC (go2rtc) when the entity is added, before
+            # this URL exists, so ask again. Without it the live view is slow HLS.
+            if hasattr(self, "async_refresh_providers"):  # HA 2024.11+
+                await self.async_refresh_providers()
             _LOGGER.info(
                 "KodaxHA (%s): RTSP server started at %s",
                 self._camera_ip,
@@ -177,6 +181,7 @@ class KodaxHACamera(CoordinatorEntity[KodaxHACoordinator], Camera):
             await self._rtsp_server.stop()
             self._rtsp_server = None
             self.coordinator.bridge = None
+            self._server_started = False  # a re-added entity must start a new server
         await super().async_will_remove_from_hass()
 
     # ── HA Camera interface ─────────────────────────────────────────────────
