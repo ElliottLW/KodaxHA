@@ -8,10 +8,11 @@ from typing import Any
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_CAMERA_IP, DOMAIN
+from .const import CONF_CAMERA_IP, DOMAIN, PAN_TILT_MODELS, PTZ_DIRECTIONS
 from .coordinator import KodaxHACoordinator
 from .sensor import _device_info
 
@@ -44,10 +45,52 @@ async def async_setup_entry(
     coordinator: KodaxHACoordinator = hass.data[DOMAIN][entry.entry_id]
     camera_ip: str = entry.data[CONF_CAMERA_IP]
 
-    async_add_entities(
+    entities: list[ButtonEntity] = [
         KodaxHAButtonEntity(coordinator, desc, camera_ip)
         for desc in BUTTON_DESCRIPTIONS
-    )
+    ]
+    udid = await coordinator.async_get_value("get_udid") or ""
+    if udid[3:6] in PAN_TILT_MODELS:
+        entities += [
+            KodaxHAPanTiltButton(coordinator, camera_ip, action)
+            for action in (*PTZ_DIRECTIONS, "calibrate")
+        ]
+    async_add_entities(entities)
+
+
+class KodaxHAPanTiltButton(CoordinatorEntity[KodaxHACoordinator], ButtonEntity):
+    """One short pan/tilt move per press, or motor calibration."""
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self, coordinator: KodaxHACoordinator, camera_ip: str, action: str
+    ) -> None:
+        super().__init__(coordinator)
+        self._action = action
+        calibrate = action == "calibrate"
+        self._attr_name = "Calibrate Pan/Tilt" if calibrate else f"Move {action.title()}"
+        self._attr_icon = "mdi:crosshairs" if calibrate else f"mdi:arrow-{action}-bold"
+        self._attr_unique_id = f"kodaxha_{camera_ip.replace('.', '_')}_ptz_{action}"
+        self._attr_device_info = _device_info(camera_ip)
+
+    async def async_press(self) -> None:
+        bridge = self.coordinator.bridge
+        if bridge is None:
+            raise HomeAssistantError(
+                "Pan/tilt needs the built-in live view (no manual stream URL)"
+            )
+        try:
+            if self._action != "calibrate":
+                await bridge.nudge(self._action)
+                return
+            value = await bridge.calibrate()
+        except OSError as err:  # includes ConnectionError
+            raise HomeAssistantError(str(err)) from err
+        if value != "0":
+            raise HomeAssistantError(
+                f"This camera refused to calibrate ({value}). Pan and tilt still work."
+            )
 
 
 class KodaxHAButtonEntity(CoordinatorEntity[KodaxHACoordinator], ButtonEntity):

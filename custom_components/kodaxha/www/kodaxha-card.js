@@ -4,7 +4,7 @@
 //
 //  Usage:
 //    type: custom:kodaxha-card
-//    camera_ip: 192.168.178.36
+//    camera_ip: 192.168.1.100
 // =============================================================================
 
 const CARD_VERSION = "1.1.0";
@@ -43,7 +43,7 @@ class KodaxHACard extends HTMLElement {
 
   setConfig(config) {
     if (!config || !config.camera_ip) {
-      throw new Error("[kodaxha-card] camera_ip is required.  Example:\n  type: custom:kodaxha-card\n  camera_ip: 192.168.178.36");
+      throw new Error("[kodaxha-card] camera_ip is required.  Example:\n  type: custom:kodaxha-card\n  camera_ip: 192.168.1.100");
     }
     this._config    = config;
     this._entityMap = null;

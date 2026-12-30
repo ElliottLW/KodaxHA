@@ -148,10 +148,11 @@ class KodaxHACamera(CoordinatorEntity[KodaxHACoordinator], Camera):
             return
 
         if self._rtsp_server is None:
-            self._rtsp_server = KodaxRTSPServer(self._camera_ip)
+            self._rtsp_server = KodaxRTSPServer(self._camera_ip, self._local_ip)
 
         if await self._rtsp_server.start(session):
             self._server_started = True
+            self.coordinator.bridge = self._rtsp_server  # pan/tilt uses it
             _LOGGER.info(
                 "KodaxHA (%s): RTSP server started at %s",
                 self._camera_ip,
@@ -175,6 +176,7 @@ class KodaxHACamera(CoordinatorEntity[KodaxHACoordinator], Camera):
         if self._rtsp_server is not None:
             await self._rtsp_server.stop()
             self._rtsp_server = None
+            self.coordinator.bridge = None
         await super().async_will_remove_from_hass()
 
     # ── HA Camera interface ─────────────────────────────────────────────────
