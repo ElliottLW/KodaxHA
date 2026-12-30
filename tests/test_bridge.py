@@ -16,7 +16,69 @@ package = types.ModuleType("kodaxha")
 package.__path__ = [str(pathlib.Path(__file__).parents[1] / "custom_components" / "kodaxha")]
 sys.modules["kodaxha"] = package
 
-from kodaxha import rtsp_server  # noqa: E402
+from kodaxha import rtsp_server, vlvl  # noqa: E402
+
+
+class FakeHTTP:
+    def __init__(self, body: str) -> None:
+        self.body = body
+
+    def get(self, url, timeout=None):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def text(self) -> str:
+        return self.body
+
+
+async def opens(port: str) -> bool:
+    rx = vlvl.VLVLFrameReceiver("192.0.2.1", "192.0.2.2", "AABBCCDDEEFF")
+    body = f"get_session_key: error=200,port1={port}&key={'ab' * 16}&surl=relay"
+    opened = await rx.open(FakeHTTP(body))
+    rx.close()
+    return opened
+
+
+class RefusingCamera:
+    def __init__(self, *args) -> None:
+        pass
+
+    async def open(self, http) -> bool:
+        return False
+
+    def close(self) -> None:
+        pass
+
+
+async def check_refused_sessions() -> None:
+    assert await opens("49000") and not await opens("-1")
+    assert "abab" not in vlvl._log_safe_response("key=" + "ab" * 16)
+
+    # retries slow down while the camera keeps refusing
+    rtsp_server.VLVLFrameReceiver = RefusingCamera
+    delays: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+        if len(delays) == 7:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    server = rtsp_server.KodaxRTSPServer("192.0.2.1", "192.0.2.2")
+    asyncio.sleep = fake_sleep
+    try:
+        await server._stream_loop()
+    except asyncio.CancelledError:
+        pass
+    finally:
+        asyncio.sleep = real_sleep
+    assert delays == [2, 4, 8, 16, 32, 60, 60], delays
 
 
 def encode_video(count: int) -> list[bytes]:
@@ -73,6 +135,7 @@ def play(url: str) -> dict[str, int]:
 
 
 async def main() -> None:
+    await check_refused_sessions()
     rtsp_server.VLVLFrameReceiver = FakeCamera
 
     async def fake_mac(ip, http):

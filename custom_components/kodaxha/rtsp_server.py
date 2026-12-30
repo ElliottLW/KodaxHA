@@ -56,6 +56,14 @@ _VIDEO, _AUDIO = 0, 1  # RTSP track ids
 _NUDGE_S = 0.5  # how long one pan/tilt press runs the motor
 _COMMAND_LINGER_S = 5.0  # keep a command-only session for repeat presses
 
+# Reconnect backoff for the VLVL session.  A camera that refuses sessions
+# (asleep, or its P2P stack stuck and offering only its cloud relay) must
+# not be hammered: every request can leave a lingering session on the
+# camera and make things worse.  The delay doubles on each failed attempt
+# up to the cap and resets whenever a session actually delivered video.
+_MIN_RECONNECT_DELAY_S = 2.0
+_MAX_RECONNECT_DELAY_S = 60.0
+
 # ── RTP helpers ────────────────────────────────────────────────────────────
 
 def _build_rtp_packet(
@@ -432,6 +440,10 @@ class KodaxRTSPServer:
         self._command_rx: VLVLFrameReceiver | None = None
         self._command_timer: asyncio.TimerHandle | None = None
         self._command_lock = asyncio.Lock()
+        # Current reconnect backoff delay (seconds); persists across _stream_loop
+        # restarts so a stuck camera is not re-probed every time the HA stream
+        # worker reconnects.
+        self._reconnect_delay = _MIN_RECONNECT_DELAY_S
 
     @property
     def rtsp_url(self) -> str | None:
@@ -579,6 +591,7 @@ class KodaxRTSPServer:
 
     async def stop(self) -> None:
         """Cancel the broadcaster task, drain client queues, and close."""
+        self._reconnect_delay = _MIN_RECONNECT_DELAY_S
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
@@ -630,11 +643,15 @@ class KodaxRTSPServer:
 
         Opens a single VLVL session and fans every frame out to all
         per-client asyncio.Queue instances in self._client_queues.  When the
-        session ends (timeout or error) it waits briefly then reopens.  Runs
+        session ends (timeout or error) it waits then reopens.  Runs
         while there are viewers; cancelled by _stop_if_idle() or stop().
-        """
-        _RECONNECT_DELAY_S = 2.0
 
+        Failed attempts back off exponentially (self._reconnect_delay):
+        a camera that refuses sessions must not be probed every couple of
+        seconds — each request can leave a lingering session on the camera
+        and worsen the situation.  The delay resets as soon as a session
+        actually delivers video.
+        """
         while True:
             async with self._command_lock:  # let a running move finish first
                 self._close_command_session()
@@ -643,11 +660,13 @@ class KodaxRTSPServer:
                 self._local_ip,
                 self._mac,  # type: ignore[arg-type]
             )
+            got_video = False
             try:
                 if await rx.open(self._http_session):
                     async for frame, capture_ms in rx.frame_stream(
                         on_audio=self._broadcast_audio, with_timestamps=True
                     ):
+                        got_video = True
                         self._rx = rx  # reading now, so commands can use it
                         self._broadcast_video(frame, capture_ms)
             except asyncio.CancelledError:
@@ -658,8 +677,15 @@ class KodaxRTSPServer:
                 self._rx = None
                 rx.close()
 
-            # Brief cooldown before reconnecting.
-            await asyncio.sleep(_RECONNECT_DELAY_S)
+            # A session that delivered video gets a brief cooldown; one that
+            # never delivered anything backs off exponentially.
+            if got_video:
+                self._reconnect_delay = _MIN_RECONNECT_DELAY_S
+            await asyncio.sleep(self._reconnect_delay)
+            if not got_video:
+                self._reconnect_delay = min(
+                    self._reconnect_delay * 2, _MAX_RECONNECT_DELAY_S
+                )
 
     def _broadcast_audio(self, data: bytes, capture_ms: int) -> None:
         for q in self._client_queues:
