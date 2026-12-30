@@ -22,10 +22,9 @@ _LOGGER = logging.getLogger(__name__)
 class KodaxHASwitchDescription(SwitchEntityDescription):
     key: str = ""
     is_on_fn: Callable[[dict[str, Any]], bool] | None = None
-    turn_on_command: str = ""
-    turn_on_params: dict[str, Any] | None = None
-    turn_off_command: str = ""
-    turn_off_params: dict[str, Any] | None = None
+    command: str = ""
+    # (camera data, turning on) -> command params
+    params_fn: Callable[[dict[str, Any], bool], dict[str, Any]] | None = None
 
 
 def _md_is_on(data: dict) -> bool:
@@ -38,47 +37,87 @@ def _sd_is_on(data: dict) -> bool:
     return data.get("sd", "0:2:3:0").split(":")[0] == "1"
 
 
+def _field(data: dict, key: str, index: int, default: int) -> int:
+    """One number out of an ``enabled:x:sensitivity:y`` detection string."""
+    try:
+        return int(data.get(key, "").split(":")[index])
+    except (ValueError, IndexError):
+        return default
+
+
+# These setters take several values at once, so keep the ones not being changed.
+def _motion_params(data: dict, on: bool) -> dict[str, Any]:
+    return {"value": int(on), "schedule": _field(data, "md", 1, 0)}
+
+
+def _sound_params(data: dict, on: bool) -> dict[str, Any]:
+    return {
+        "value": int(on),
+        "sensitivity": _field(data, "sd", 2, 0) or 3,
+        "schedule": _field(data, "sd", 1, 0),
+    }
+
+
+def _led_params(data: dict, on: bool) -> dict[str, Any]:
+    return {"enable": int(on), "on_time": 180, "red_led_affect": 0}
+
+
+def _auto_remove_params(data: dict, on: bool) -> dict[str, Any]:
+    return {"value": int(on), "clips": data.get("sdnoclips") or 10}
+
+
+def _value_params(data: dict, on: bool) -> dict[str, Any]:
+    return {"value": int(on)}
+
+
 SWITCH_DESCRIPTIONS: tuple[KodaxHASwitchDescription, ...] = (
     KodaxHASwitchDescription(
         key="motion_detection",
         name="Motion Detection",
         icon="mdi:motion-sensor",
         is_on_fn=_md_is_on,
-        turn_on_command="set_motion_source",
-        turn_on_params={"value": 1, "schedule": 0},
-        turn_off_command="set_motion_source",
-        turn_off_params={"value": 0, "schedule": 0},
+        command="set_motion_source",
+        params_fn=_motion_params,
     ),
     KodaxHASwitchDescription(
         key="sound_detection",
         name="Sound Detection",
         icon="mdi:microphone",
         is_on_fn=_sd_is_on,
-        # Enable with medium sensitivity; sensitivity is preserved if already set
-        turn_on_command="set_sound_detection",
-        turn_on_params={"value": 1, "sensitivity": 3, "schedule": 0},
-        turn_off_command="set_sound_detection",
-        turn_off_params={"value": 0, "sensitivity": 3, "schedule": 0},
+        command="set_sound_detection",
+        params_fn=_sound_params,
     ),
     KodaxHASwitchDescription(
         key="blue_led",
         name="Blue LED",
         icon="mdi:led-on",
         is_on_fn=lambda d: d.get("blue_led_en") == "1",
-        turn_on_command="set_blue_led",
-        turn_on_params={"enable": 1, "on_time": 180, "red_led_affect": 0},
-        turn_off_command="set_blue_led",
-        turn_off_params={"enable": 0, "on_time": 180, "red_led_affect": 0},
+        command="set_blue_led",
+        params_fn=_led_params,
     ),
     KodaxHASwitchDescription(
         key="sdatrm",
         name="Auto-Remove Old Clips",
         icon="mdi:delete-clock",
         is_on_fn=lambda d: d.get("sdatrm") == "1",
-        turn_on_command="auto_rm_clip",
-        turn_on_params={"value": 1, "clips": 10},
-        turn_off_command="auto_rm_clip",
-        turn_off_params={"value": 0, "clips": 10},
+        command="auto_rm_clip",
+        params_fn=_auto_remove_params,
+    ),
+    KodaxHASwitchDescription(
+        key="storage",
+        name="Save Motion Clips to SD",
+        icon="mdi:filmstrip",
+        is_on_fn=lambda d: d.get("storage") == "1",
+        command="set_motion_storage",
+        params_fn=_value_params,
+    ),
+    KodaxHASwitchDescription(
+        key="snapshot_storage",
+        name="Save Motion Snapshots to SD",
+        icon="mdi:image",
+        is_on_fn=lambda d: d.get("snapshot_storage") == "1",
+        command="set_motion_snapshot_storage",
+        params_fn=_value_params,
     ),
 )
 
@@ -126,15 +165,14 @@ class KodaxHASwitchEntity(CoordinatorEntity[KodaxHACoordinator], SwitchEntity):
             return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.async_send_command(
-            self.entity_description.turn_on_command,
-            self.entity_description.turn_on_params,
-        )
-        await self.coordinator.async_request_refresh()
+        await self._async_set(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._async_set(False)
+
+    async def _async_set(self, on: bool) -> None:
+        desc = self.entity_description
         await self.coordinator.async_send_command(
-            self.entity_description.turn_off_command,
-            self.entity_description.turn_off_params,
+            desc.command, desc.params_fn(self.coordinator.data or {}, on)  # type: ignore[misc]
         )
         await self.coordinator.async_request_refresh()
