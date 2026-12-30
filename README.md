@@ -6,18 +6,19 @@ A HACS-installable custom integration for **Kodak Smart Home cameras** after Kod
 
 ## Features
 
-- 📷 **Camera entity** — live H.264 video (~11 fps, 1280×720) via a built-in VLVL→RTSP bridge; JPEG snapshots via ffmpeg; HomeKit support
+- 📷 **Camera entity** — live H.264 video (~11 fps, 1280×720) with sound via a built-in VLVL→RTSP bridge; JPEG snapshots via ffmpeg; HomeKit support
 - 📊 **Sensors** — battery, WiFi signal, temperature, humidity, SD card usage, bitrate
 - 🔔 **Binary sensors** — charging status, motion recording
-- 🔀 **Switches** — motion detection, sound detection, blue LED, auto-remove old clips
-- 🎛️ **Selects** — night vision, video resolution, motion sensitivity, camera orientation
+- 🔀 **Switches** — motion detection, sound detection, blue LED, auto-remove old clips, save motion clips/snapshots to SD
+- 🎛️ **Selects** — night vision, video resolution and quality, motion and sound sensitivity, camera orientation, anti-flicker, image profile
+- 🕹️ **Pan & tilt** — move buttons and calibration on models that have a motor
 - 🔄 **Button** — restart camera
 - 🃏 **Lovelace card** — self-registering dashboard card with the main controls in one panel
 - ⚙️ **Zero re-add config** — stream/snapshot URLs and poll interval changeable via *Configure* at any time
 
-Pan & tilt, sound, motion zones, Wi-Fi changes and first-time setup of a new
-camera are coming in **KodaxWeb**, a standalone companion web app that will be
-published in its own repository.
+Motion zones, a backup Wi-Fi network and first-time setup of a new camera are
+in [**KodaxWeb**](https://github.com/ElliottLW/KodaxWeb), the standalone
+companion web app. Both projects are free for non-commercial use.
 
 ---
 
@@ -99,12 +100,27 @@ Kodak cameras stream H.264 video using a proprietary, AES-encrypted UDP protocol
 1. Fetches the camera's MAC address automatically
 2. Starts a minimal RTSP server bound to `localhost` (port chosen automatically, no config needed)
 3. Opens a VLVL session, switches it to the camera's full-rate stream mode and acknowledges packets so the camera keeps streaming
-4. Decrypts each frame with the session key and forwards it as RTP/H.264
+4. Decrypts video and audio with the session key and forwards them as RTP (H.264 and G.722, not transcoded)
 5. HA's built-in stream component proxies the RTSP stream as HLS / WebRTC to the frontend
 
 See [CAMERA_API.md](CAMERA_API.md) for the full protocol.
 
 The result: **the Live View card "just works"** after adding the integration, as long as HA and the camera are on the same network.
+
+### Sound
+
+The camera's microphone is offered as a G.722 audio track. You hear it in
+players that support G.722, such as Home Assistant's WebRTC view or VLC. Home
+Assistant's HLS fallback plays video only.
+
+### Pan & tilt
+
+On pan/tilt models each press of a **Move** button is one short movement. They
+share the live view's camera session, so they work while you watch.
+
+There are no software end-stops, and an uncalibrated camera does not stop by
+itself at its mechanical limits: stop pressing when it reaches the end. Some
+cameras refuse to calibrate; pan and tilt still work.
 
 ### Snapshots (thumbnails)
 
@@ -172,11 +188,19 @@ In Homebridge, add a camera source pointed at the RTSP URL that HA logs on start
 | `switch.kodak_camera_sound_detection` | Switch | Enable/disable sound |
 | `switch.kodak_camera_blue_led` | Switch | LED on/off |
 | `switch.kodak_camera_auto_remove_old_clips` | Switch | Auto-remove SD clips |
+| `switch.kodak_camera_save_motion_clips_to_sd` | Switch | Save motion clips to SD |
+| `switch.kodak_camera_save_motion_snapshots_to_sd` | Switch | Save motion snapshots to SD |
 | `select.kodak_camera_night_vision` | Select | Auto / On / Off |
 | `select.kodak_camera_video_resolution` | Select | 480p / 720p |
 | `select.kodak_camera_motion_sensitivity` | Select | Low / Medium / High |
 | `select.kodak_camera_camera_orientation` | Select | Normal / Ceiling Mount |
+| `select.kodak_camera_video_quality` | Select | Bitrate; your choice is restored if the camera resets it |
+| `select.kodak_camera_sound_sensitivity` | Select | Low / Medium / High |
+| `select.kodak_camera_anti_flicker` | Select | 50 / 60 Hz |
+| `select.kodak_camera_image_profile` | Select | Image profile 0–2 |
 | `button.kodak_camera_restart_camera` | Button | Restart |
+| `button.kodak_camera_move_up` / `down` / `left` / `right` | Button | One short move (pan/tilt models) |
+| `button.kodak_camera_calibrate_pan_tilt` | Button | Motor calibration (pan/tilt models) |
 
 ---
 

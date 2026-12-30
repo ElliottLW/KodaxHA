@@ -13,6 +13,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN, CMD_GET_CAMINFO, CMD_GET_TEMP_HUMID, WIFI_SCAN_FLAGS
+from .rtsp_server import KodaxRTSPServer
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -62,6 +63,7 @@ class KodaxHACoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.camera_ip = camera_ip
         self.base_url = f"http://{camera_ip}/"
         self._session = async_get_clientsession(hass)
+        self.bridge: KodaxRTSPServer | None = None  # set by the camera entity
 
     # ── Public helpers ──────────────────────────────────────────────────────
 
@@ -82,17 +84,35 @@ class KodaxHACoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 async with self._session.get(
                     url, timeout=aiohttp.ClientTimeout(total=8)
                 ) as resp:
-                    success = resp.status == 200
-                    if not success:
+                    if resp.status != 200:
                         _LOGGER.warning(
                             "Camera returned HTTP %d for command %s",
                             resp.status,
                             command,
                         )
-                    return success
+                        return False
+                    body = await resp.text()
+                    if _rejected(command, body):
+                        _LOGGER.warning("Camera rejected %s: %s", command, body.strip())
+                        return False
+                    return True
         except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.error("Failed to send command %s: %s", command, err)
             return False
+
+    async def async_get_value(self, command: str) -> str | None:
+        """Return the text after ``<command>:``, or None if unreachable."""
+        try:
+            async with self._session.get(
+                self.base_url + "?req=" + command,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                body = (await resp.text()).strip()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("Error fetching %s: %s", command, err)
+            return None
+        prefix = command + ":"
+        return body[len(prefix):].strip() if body.startswith(prefix) else None
 
     # ── Internal polling ────────────────────────────────────────────────────
 
@@ -165,6 +185,15 @@ class KodaxHACoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.warning("Error fetching %s: %s", command, err)
             return None
+
+
+def _rejected(command: str, body: str) -> bool:
+    """The camera answers HTTP 200 even on failure, with e.g. ``<command>: -1``."""
+    if command == "set_night_vision":  # replies with other numbers on success
+        return False
+    prefix = command + ":"
+    body = body.strip()
+    return body.startswith(prefix) and body[len(prefix):].strip().startswith("-")
 
 
 def _safe_float(value: str | None, default: float = 0.0) -> float:

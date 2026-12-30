@@ -81,6 +81,17 @@ FLIP_OPTIONS: dict[str, int] = {
 }
 FLIP_VALUES: dict[int, str] = {v: k for k, v in FLIP_OPTIONS.items()}
 
+# ── Anti-flicker and image profile options ─────────────────────────────────
+FLICKER_OPTIONS: dict[str, int] = {"50 Hz": 50, "60 Hz": 60}
+FLICKER_VALUES: dict[int, str] = {v: k for k, v in FLICKER_OPTIONS.items()}
+
+IMAGE_PROFILE_OPTIONS: dict[str, int] = {"Profile 0": 0, "Profile 1": 1, "Profile 2": 2}
+IMAGE_PROFILE_VALUES: dict[int, str] = {v: k for k, v in IMAGE_PROFILE_OPTIONS.items()}
+
+# ── Pan/tilt ───────────────────────────────────────────────────────────────
+PAN_TILT_MODELS = ("006", "008", "018")  # characters 4-6 of the UDID
+PTZ_DIRECTIONS = ("up", "down", "left", "right")
+
 # ── Motion/sound sensitivity options ───────────────────────────────────────
 SENSITIVITY_LOW = "low"
 SENSITIVITY_MEDIUM = "medium"
