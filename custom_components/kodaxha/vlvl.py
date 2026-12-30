@@ -131,6 +131,8 @@ class VLVLFrameReceiver:
         self._cmd_seq = 0
         self._pending: dict[int, asyncio.Future[str]] = {}
         self._streaming = False
+        self._first_missing: int | None = None  # lowest seqC not yet received
+        self._seen: set[int] = set()  # seqCs received above it
 
     # ── Public API ──────────────────────────────────────────────────────────
 
@@ -270,7 +272,8 @@ class VLVLFrameReceiver:
 
         A frame is released as soon as all its packets have arrived, always in
         order; one whose packets never all arrive is dropped after a short
-        wait so it can't hold up the stream.
+        wait so it can't hold up the stream.  After any loss, P-frames are
+        withheld until the next keyframe: decoding them would smear.
 
         Runs indefinitely; the caller should cancel the enclosing task to stop.
         If the session dies (no packets for _SESSION_TIMEOUT_S seconds) the
@@ -282,6 +285,9 @@ class VLVLFrameReceiver:
         loop = asyncio.get_running_loop()
         pending: dict[int, _PendingFrame] = {}  # seqS -> frame being assembled
         released_up_to = -1  # seqS of the last frame released or dropped
+        need_keyframe = False  # something was lost
+        self._first_missing = None
+        self._seen.clear()
 
         self._streaming = True
         mode_task = None
@@ -304,22 +310,24 @@ class VLVLFrameReceiver:
                 while pending:
                     oldest = min(pending)
                     head = pending[oldest]
-                    if head.complete:
-                        del pending[oldest]
-                        released_up_to = oldest
-                        data = self._assemble(head.packets)
-                        yield (data, head.ts_ms) if with_timestamps else data
+                    # A gap before this frame may be a whole frame not seen yet.
+                    gap = self._first_missing < oldest
+                    if not head.complete or gap:
+                        done = [f.completed_at for f in pending.values() if f.completed_at is not None]
+                        if not done or loop.time() - min(done) <= _LOST_FRAME_WAIT_S:
+                            break  # give the camera time to resend
+                        _LOGGER.debug("VLVL lost data at or before frame %d", oldest)
+                        need_keyframe = True
+                        self._skip_to(oldest)
+                    del pending[oldest]
+                    released_up_to = oldest
+                    if not head.complete:
                         continue
-                    newer_done = [
-                        f.completed_at for s, f in pending.items()
-                        if s != oldest and f.completed_at is not None
-                    ]
-                    if newer_done and loop.time() - min(newer_done) > _LOST_FRAME_WAIT_S:
-                        _LOGGER.debug("VLVL dropping incomplete frame %d", oldest)
-                        del pending[oldest]  # lost packets: give up on it
-                        released_up_to = oldest
+                    data = self._assemble(head.packets)
+                    if need_keyframe and not is_keyframe(data):
                         continue
-                    break
+                    need_keyframe = False
+                    yield (data, head.ts_ms) if with_timestamps else data
         finally:
             self._streaming = False
             if mode_task is not None:
@@ -344,16 +352,14 @@ class VLVLFrameReceiver:
         per packet for the next 336 seqCs.  Without them it stalls after a
         couple of frames.
         """
-        base: int | None = None
-        seen: set[int] = set()
         last_ack = 0.0
         last_packet = loop.time()
         while self._sock is not None:
             now = loop.time()
-            if base is not None and now - last_ack >= _ACK_INTERVAL_S:
+            if self._first_missing is not None and now - last_ack >= _ACK_INTERVAL_S:
                 last_ack = now
-                ring = bytes(1 if base + i in seen else 0 for i in range(_ACK_WINDOW))
-                packet = _VLVL_MAGIC + bytes((0, _VLVL_ACK_TYPE)) + struct.pack(">I", base) + ring
+                ring = bytes(1 if self._first_missing + i in self._seen else 0 for i in range(_ACK_WINDOW))
+                packet = _VLVL_MAGIC + bytes((0, _VLVL_ACK_TYPE)) + struct.pack(">I", self._first_missing) + ring
                 try:
                     await loop.sock_sendto(self._sock, packet, (self._camera_ip, self._camera_port))
                 except OSError:
@@ -361,10 +367,10 @@ class VLVLFrameReceiver:
             try:
                 raw: bytes = await asyncio.wait_for(
                     loop.sock_recv(self._sock, 65536),
-                    timeout=_ACK_INTERVAL_S if base is not None else _SESSION_TIMEOUT_S,
+                    timeout=_ACK_INTERVAL_S if self._first_missing is not None else _SESSION_TIMEOUT_S,
                 )
             except asyncio.TimeoutError:
-                if base is not None and loop.time() - last_packet < _SESSION_TIMEOUT_S:
+                if self._first_missing is not None and loop.time() - last_packet < _SESSION_TIMEOUT_S:
                     continue  # quiet moment; keep ACKing
                 _LOGGER.debug("VLVL stream timeout — stopping (port %d)", self._port)
                 return
@@ -382,18 +388,23 @@ class VLVLFrameReceiver:
                 continue
             seq_s, seq_c = struct.unpack_from(">II", raw, 12)
 
-            if base is None:
-                base = seq_c
-            if seq_c >= base:
-                seen.add(seq_c)
-                if seq_c >= base + _ACK_WINDOW:  # fell too far behind: slide
-                    base = seq_c - _ACK_WINDOW + 1
-                    seen = {s for s in seen if s >= base}
-                while base in seen:
-                    seen.discard(base)
-                    base += 1
+            if self._first_missing is None:
+                self._first_missing = seq_c
+            if seq_c >= self._first_missing:
+                self._seen.add(seq_c)
+                # fell too far behind: slide the window
+                self._skip_to(seq_c - _ACK_WINDOW + 1)
             ts_ms, count = struct.unpack_from(">IH", raw, 6)
             yield pkt_type, seq_s, seq_c, raw[_VLVL_HEADER_SIZE:], ts_ms, count
+
+    def _skip_to(self, seq: int) -> None:
+        """Stop waiting for anything before ``seq``; step over what has arrived."""
+        if seq > self._first_missing:
+            self._first_missing = seq
+            self._seen = {s for s in self._seen if s >= seq}
+        while self._first_missing in self._seen:
+            self._seen.discard(self._first_missing)
+            self._first_missing += 1
 
     # ── Command channel ─────────────────────────────────────────────────────
     # Same text commands as the HTTP API (``req=<cmd>&k=v``), but carried in
