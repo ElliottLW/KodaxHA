@@ -263,6 +263,16 @@ registration steps are no longer needed:
 The camera reboots onto the new network. The companion KodaxWeb app implements this, but it
 hasn't been tested end-to-end against a camera in pairing mode.
 
+### 4.1 After pairing: the dead cloud check
+
+A new camera then tries to reach the manufacturer's servers
+(`api-t01-r3.perimetersafe.com` and the matching MQTT, STUN and NTP hosts,
+already in firmware). They no longer resolve. The official app reports
+"setup failed", the camera's setup log says `1_FailToConnServer`, and a few
+minutes later it leaves your Wi-Fi and returns to pairing mode. Cameras that
+completed this check while the service existed stay on the LAN. KodaxWeb has an
+optional local stand-in for the check (`--cloud-sink`); see its README.
+
 ---
 
 ## 5. VLVL → RTSP bridge (Home Assistant integration)
@@ -273,6 +283,13 @@ Full mode, and forwards each access unit as RTP/H.264 (RFC 6184, FU-A above
 1400 bytes, payload type 96, 90 kHz timestamps taken from the camera's capture
 times). New clients start at the next keyframe; thumbnails use the last
 keyframe.
+
+Audio is offered as a second track, passed through as G.722 (static payload
+type 9). Its RTP clock is 8000 Hz by convention although the audio is 16 kHz,
+so each 512-byte packet (64 ms) advances it by 512.
+
+Pan/tilt commands use the stream's session, or a short-lived one when nobody is
+watching. Each button press moves for 0.5 s and then sends `motor_stop`.
 
 ---
 

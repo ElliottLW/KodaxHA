@@ -21,14 +21,15 @@ Protocol notes:
   • NALUs larger than _RTP_MAX_PAYLOAD_BYTES are fragmented with FU-A (RFC 6184 §5.8)
   • RTP timestamps come from the camera's capture times, so players can smooth
     out the bursts the camera's Wi-Fi delivers frames in
-  • The camera's audio (G.722, 16 kHz) is not offered yet
+  • Audio is passed through as G.722 (RTP payload type 9), not transcoded
+  • Pan/tilt commands share the camera's one VLVL session with the stream
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import random
+import re
 import socket
 import struct
 import time
@@ -51,6 +52,9 @@ _RTP_MAX_PAYLOAD_BYTES = 1400  # stay safely below typical MTU
 _RTSP_SERVER_BIND_IP = "127.0.0.1"  # loopback only — HA accesses via localhost
 _MAX_CLIENTS_QUEUED = 2
 _IDLE_STOP_S = 30.0  # keep streaming this long after the last viewer leaves
+_VIDEO, _AUDIO = 0, 1  # RTSP track ids
+_NUDGE_S = 0.5  # how long one pan/tilt press runs the motor
+_COMMAND_LINGER_S = 5.0  # keep a command-only session for repeat presses
 
 # ── RTP helpers ────────────────────────────────────────────────────────────
 
@@ -60,10 +64,11 @@ def _build_rtp_packet(
     seq: int,
     timestamp: int,
     marker: bool = False,
+    payload_type: int = 96,  # dynamic: H264
 ) -> bytes:
     """Build a single RTP packet (RFC 3550 header + payload)."""
     flags = 0b10_0_0_0000  # version=2, no padding, no extension, CC=0
-    marker_pt = (0x80 if marker else 0x00) | 96  # PT=96 (dynamic H264)
+    marker_pt = (0x80 if marker else 0x00) | payload_type
     header = struct.pack(
         "!BBHII",
         flags,
@@ -80,7 +85,9 @@ def _rtp_interleave(channel: int, rtp: bytes) -> bytes:
     return struct.pack("!BBH", 0x24, channel, len(rtp)) + rtp
 
 
-def _nalu_packets(nalu: bytes, ssrc: int, seq: int, ts: int) -> list[bytes]:
+def _nalu_packets(
+    nalu: bytes, ssrc: int, seq: int, ts: int, channel: int = 0
+) -> list[bytes]:
     """Convert one NALU into a list of RTP packets (single-NAL or FU-A).
 
     Returns a list of interleaved RTSP/RTP byte strings ready to write on
@@ -102,7 +109,7 @@ def _nalu_packets(nalu: bytes, ssrc: int, seq: int, ts: int) -> list[bytes]:
     if len(nalu) <= max_payload:
         # Single NAL unit packet
         pkt = _build_rtp_packet(nalu, ssrc, seq, ts, marker=True)
-        result.append(_rtp_interleave(0, pkt))
+        result.append(_rtp_interleave(channel, pkt))
     else:
         # FU-A fragmentation
         nal_header = nalu[0]
@@ -119,8 +126,7 @@ def _nalu_packets(nalu: bytes, ssrc: int, seq: int, ts: int) -> list[bytes]:
             payload = bytes([fu_indicator, fu_header]) + chunk
             marker = i == len(chunks) - 1
             pkt = _build_rtp_packet(payload, ssrc, seq + i, ts, marker=marker)
-            result.append(_rtp_interleave(0, pkt))
-        seq += len(chunks) - 1  # caller must handle seq advance
+            result.append(_rtp_interleave(channel, pkt))
 
     return result
 
@@ -183,6 +189,8 @@ class _RTSPClientHandler:
         self._ssrc = random.randint(0, 0xFFFFFFFF)
         self._rtp_seq: int = random.randint(0, 0xFFFF)
         self._rtp_ts: int = random.randint(0, 0xFFFFFFFF)
+        self._audio_seq: int = random.randint(0, 0xFFFF)
+        self._channels: dict[int, int] = {}  # track -> interleaved RTP channel
 
     # -- RTSP request dispatcher ----------------------------------------
 
@@ -228,7 +236,7 @@ class _RTSPClientHandler:
                 elif method == "DESCRIBE":
                     await self._handle_describe(cseq)
                 elif method == "SETUP":
-                    await self._handle_setup(cseq, headers)
+                    await self._handle_setup(cseq, parts[1], headers)
                 elif method == "PLAY":
                     await self._handle_play(cseq, http_session)
                 elif method == "TEARDOWN":
@@ -255,6 +263,9 @@ class _RTSPClientHandler:
             "a=rtpmap:96 H264/90000\r\n"
             f"a=fmtp:96 packetization-mode=1;profile-level-id={PROFILE_LEVEL_ID};"
             f"sprop-parameter-sets={SPS_B64},{PPS_B64}\r\n"
+            "m=audio 0 RTP/AVP 9\r\n"
+            "a=control:trackID=1\r\n"
+            "a=rtpmap:9 G722/8000\r\n"  # 8000 is G.722's RTP quirk; it is 16 kHz
         )
         body = sdp.encode()
         await self._send_response(
@@ -267,12 +278,23 @@ class _RTSPClientHandler:
             body,
         )
 
-    async def _handle_setup(self, cseq: str, headers: dict[str, str]) -> None:
+    async def _handle_setup(self, cseq: str, url: str, headers: dict[str, str]) -> None:
+        track = _AUDIO if url.rstrip("/").endswith("trackID=1") else _VIDEO
+        transport = headers.get("TRANSPORT", "")
+        if transport and "TCP" not in transport.upper():
+            await self._send_response(cseq, "461 Unsupported Transport")
+            return
+        match = re.search(r"interleaved=(\d+)", transport)
+        channel = int(match.group(1)) if match else 2 * track
+        if not 0 <= channel <= 254:
+            await self._send_response(cseq, "461 Unsupported Transport")
+            return
+        self._channels[track] = channel
         await self._send_response(
             cseq,
             "200 OK",
             {
-                "Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
+                "Transport": f"RTP/AVP/TCP;unicast;interleaved={channel}-{channel + 1}",
                 "Session": self._session_id,
             },
         )
@@ -289,45 +311,58 @@ class _RTSPClientHandler:
             },
         )
         # Subscribe to the server's continuous broadcaster.
-        # Items are (frame, camera capture ms); None signals the stream ended.
-        frame_q: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue(maxsize=30)
-        self._subscribe(frame_q)  # starts the camera stream if it isn't running
+        # Items are (track, data, camera capture ms); None means the stream ended.
+        queue: asyncio.Queue[tuple[int, bytes, int] | None] = asyncio.Queue(maxsize=90)
+        self._subscribe(queue)  # starts the camera stream if it isn't running
         start_ts = self._rtp_ts
+        audio_start = audio_ts = 0  # G.722 RTP clock: 8 ticks per ms
         base_ms: int | None = None
         last_ms = 0
-        waiting_for_key = True
         try:
             while True:
                 try:
-                    item = await asyncio.wait_for(frame_q.get(), timeout=30.0)
+                    item = await asyncio.wait_for(queue.get(), timeout=30.0)
                 except asyncio.TimeoutError:
                     break
                 if item is None:
                     break
-                frame, capture_ms = item
-                if waiting_for_key:
-                    if not is_keyframe(frame):
-                        continue  # P-frames are useless until the first keyframe
-                    waiting_for_key = False
+                track, data, capture_ms = item
+                if base_ms is None:
+                    # P-frames are useless until the first keyframe
+                    if track != _VIDEO or not is_keyframe(data):
+                        continue
+                    start_ts, base_ms, last_ms = self._rtp_ts, capture_ms, capture_ms
+                elif not -5000 < capture_ms - last_ms < 5000:
+                    # the camera clock jumped (new session)
+                    start_ts, base_ms = (self._rtp_ts + 6000) & 0xFFFFFFFF, capture_ms
+                    audio_start = audio_ts + 533  # the same 67 ms gap
+                last_ms = capture_ms
+                elapsed_ms = capture_ms - base_ms
                 # Stamp with the camera's capture time, not arrival time: the
                 # camera's Wi-Fi delivers frames in bursts, and capture times
                 # let the player show them evenly.
-                if base_ms is None or not 0 <= capture_ms - last_ms < 5000:
-                    # first frame, or the camera clock jumped (new session)
-                    start_ts, base_ms = (self._rtp_ts + 6000) & 0xFFFFFFFF, capture_ms
-                last_ms = capture_ms
-                self._rtp_ts = (start_ts + (capture_ms - base_ms) * 90) & 0xFFFFFFFF
-                nalus = _split_nalus(frame)
-                for nalu in nalus:
-                    pkts = _nalu_packets(nalu, self._ssrc, self._rtp_seq, self._rtp_ts)
-                    self._rtp_seq = (self._rtp_seq + len(pkts)) & 0xFFFF
-                    for pkt in pkts:
-                        self._writer.write(pkt)
+                if track == _VIDEO:
+                    self._rtp_ts = (start_ts + elapsed_ms * 90) & 0xFFFFFFFF
+                    for nalu in _split_nalus(data):
+                        pkts = _nalu_packets(
+                            nalu, self._ssrc, self._rtp_seq, self._rtp_ts,
+                            self._channels.get(_VIDEO, 0),
+                        )
+                        self._rtp_seq = (self._rtp_seq + len(pkts)) & 0xFFFF
+                        for pkt in pkts:
+                            self._writer.write(pkt)
+                elif _AUDIO in self._channels:
+                    audio_ts = audio_start + elapsed_ms * 8
+                    rtp = _build_rtp_packet(
+                        data, self._ssrc ^ 1, self._audio_seq, audio_ts, payload_type=9
+                    )
+                    self._audio_seq = (self._audio_seq + 1) & 0xFFFF
+                    self._writer.write(_rtp_interleave(self._channels[_AUDIO], rtp))
                 await self._writer.drain()
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         finally:
-            self._unsubscribe(frame_q)
+            self._unsubscribe(queue)
 
     # -- RTSP response builder ------------------------------------------
 
@@ -372,10 +407,10 @@ class KodaxRTSPServer:
         await server.stop()                      # shuts down cleanly
     """
 
-    def __init__(self, camera_ip: str) -> None:
+    def __init__(self, camera_ip: str, local_ip: str | None = None) -> None:
         self._camera_ip = camera_ip
         self._mac: str | None = None
-        self._local_ip: str = get_local_ip_for(camera_ip)
+        self._local_ip: str = local_ip or get_local_ip_for(camera_ip)
         self._server: asyncio.AbstractServer | None = None
         self._port: int = 0
         self._http_session: Any = None
@@ -391,6 +426,12 @@ class KodaxRTSPServer:
         # a competing VLVL session.
         self._last_frame: bytes | None = None
         self._last_frame_at = 0.0
+        # The camera allows one session: commands use the stream's, or a
+        # short-lived one of their own while nobody is watching.
+        self._rx: VLVLFrameReceiver | None = None
+        self._command_rx: VLVLFrameReceiver | None = None
+        self._command_timer: asyncio.TimerHandle | None = None
+        self._command_lock = asyncio.Lock()
 
     @property
     def rtsp_url(self) -> str | None:
@@ -442,6 +483,56 @@ class KodaxRTSPServer:
             _LOGGER.debug("KodaxRTSPServer: no viewers, stopping camera stream")
             self._stream_task.cancel()
             self._stream_task = None
+
+    # -- commands (pan/tilt only work inside a VLVL session) -----------
+
+    async def nudge(self, direction: str) -> None:
+        """Run the motor briefly in one direction, then stop it.
+
+        shortcut: fixed short moves instead of software end-stops; add marked
+        limits if repeated presses into the ends become a problem.
+        """
+        async with self._command_lock:
+            try:
+                await self._send(f"motor_{direction}", f"&time={_now_ms()}", 0.3)
+                await asyncio.sleep(_NUDGE_S)
+            finally:
+                # longer timeout: the stop is re-sent until the camera replies
+                await self._send("motor_stop", f"&time={_now_ms()}", 1.0)
+
+    async def calibrate(self) -> str:
+        """Start pan/tilt calibration; return the camera's value ("0" is success)."""
+        async with self._command_lock:
+            reply = await self._send("motor_calibration", "&mode=1", 2.0)
+        if reply is None:
+            raise ConnectionError("the camera did not reply")
+        return reply.split(":", 1)[-1].strip()
+
+    async def _send(self, req: str, params: str, timeout: float) -> str | None:
+        """Send over whichever session is open. Call with _command_lock held."""
+        rx = self._rx or self._command_rx
+        if rx is None:
+            if self.is_streaming:
+                raise ConnectionError("live view is still starting, try again")
+            rx = VLVLFrameReceiver(self._camera_ip, self._local_ip, self._mac)  # type: ignore[arg-type]
+            if not await rx.open(self._http_session):
+                raise ConnectionError("the camera is busy, try again in 30 seconds")
+            self._command_rx = rx
+        if rx is self._command_rx:
+            if self._command_timer is not None:
+                self._command_timer.cancel()
+            self._command_timer = asyncio.get_running_loop().call_later(
+                _COMMAND_LINGER_S, self._close_command_session
+            )
+        return await rx.send_command(req, params, timeout=timeout)
+
+    def _close_command_session(self) -> None:
+        if self._command_timer is not None:
+            self._command_timer.cancel()
+            self._command_timer = None
+        if self._command_rx is not None:
+            self._command_rx.close()
+            self._command_rx = None
 
     async def start(self, http_session: Any) -> bool:  # noqa: ANN001
         """Bind the RTSP port and start accepting clients.
@@ -498,6 +589,7 @@ class KodaxRTSPServer:
             except asyncio.CancelledError:
                 pass
             self._stream_task = None
+        self._close_command_session()
         # Signal any waiting RTSP clients that the stream has ended.
         for q in list(self._client_queues):
             try:
@@ -544,56 +636,59 @@ class KodaxRTSPServer:
         _RECONNECT_DELAY_S = 2.0
 
         while True:
+            async with self._command_lock:  # let a running move finish first
+                self._close_command_session()
             rx = VLVLFrameReceiver(
                 self._camera_ip,
                 self._local_ip,
                 self._mac,  # type: ignore[arg-type]
             )
             try:
-                opened = await rx.open(self._http_session)
+                if await rx.open(self._http_session):
+                    async for frame, capture_ms in rx.frame_stream(
+                        on_audio=self._broadcast_audio, with_timestamps=True
+                    ):
+                        self._rx = rx  # reading now, so commands can use it
+                        self._broadcast_video(frame, capture_ms)
             except asyncio.CancelledError:
-                rx.close()
-                return
-            if not opened:
-                try:
-                    await asyncio.sleep(_RECONNECT_DELAY_S)
-                except asyncio.CancelledError:
-                    return
-                continue
-
-            try:
-                async for frame, capture_ms in rx.frame_stream(with_timestamps=True):
-                    key = is_keyframe(frame)
-                    if key:
-                        self._last_frame = frame  # thumbnails need a keyframe
-                        self._last_frame_at = time.monotonic()
-                    for q in list(self._client_queues):
-                        if q in self._resync:
-                            if not key:
-                                continue
-                            self._resync.discard(q)
-                        try:
-                            q.put_nowait((frame, capture_ms))
-                        except asyncio.QueueFull:
-                            # A slow client can't skip a P-frame without
-                            # smearing: drop its backlog and restart it at the
-                            # next keyframe instead.
-                            while not q.empty():
-                                q.get_nowait()
-                            if key:
-                                q.put_nowait((frame, capture_ms))
-                            else:
-                                self._resync.add(q)
-            except asyncio.CancelledError:
-                rx.close()
                 return  # server shutting down
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.debug("VLVL broadcaster error: %s", exc)
             finally:
+                self._rx = None
                 rx.close()
 
             # Brief cooldown before reconnecting.
+            await asyncio.sleep(_RECONNECT_DELAY_S)
+
+    def _broadcast_audio(self, data: bytes, capture_ms: int) -> None:
+        for q in self._client_queues:
+            if not q.full():  # audio can be dropped; video can't
+                q.put_nowait((_AUDIO, data, capture_ms))
+
+    def _broadcast_video(self, frame: bytes, capture_ms: int) -> None:
+        key = is_keyframe(frame)
+        if key:
+            self._last_frame = frame  # thumbnails need a keyframe
+            self._last_frame_at = time.monotonic()
+        item = (_VIDEO, frame, capture_ms)
+        for q in self._client_queues:
+            if q in self._resync:
+                if not key:
+                    continue
+                self._resync.discard(q)
             try:
-                await asyncio.sleep(_RECONNECT_DELAY_S)
-            except asyncio.CancelledError:
-                return
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                # A slow client can't skip a P-frame without smearing: drop its
+                # backlog and restart it at the next keyframe instead.
+                while not q.empty():
+                    q.get_nowait()
+                if key:
+                    q.put_nowait(item)
+                else:
+                    self._resync.add(q)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)  # the camera expects a fresh timestamp
