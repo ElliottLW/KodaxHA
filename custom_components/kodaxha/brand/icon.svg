@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect width="256" height="256" rx="56" fill="#1F3A40"/>
+  <!-- house-shaped camera body and lens wedge -->
+  <path d="M36 108 L104 54 L172 108 L172 204 L36 204 Z" fill="#F29F3D" stroke="#F29F3D" stroke-width="18" stroke-linejoin="round"/>
+  <path d="M188 140 L220 118 Q228 113 228 123 L228 193 Q228 203 220 198 L188 176 Z" fill="#F29F3D"/>
+  <!-- lens -->
+  <circle cx="104" cy="150" r="40" fill="#FFF1D6"/>
+  <circle cx="104" cy="150" r="27" fill="#1F3A40"/>
+  <circle cx="114" cy="140" r="8" fill="#FFF1D6"/>
+</svg>
