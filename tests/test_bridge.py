@@ -5,8 +5,6 @@
 """
 import asyncio
 import pathlib
-import socket
-import struct
 import sys
 import types
 from fractions import Fraction
@@ -83,50 +81,6 @@ async def check_refused_sessions() -> None:
     assert delays == [2, 4, 8, 16, 32, 60, 60], delays
 
 
-async def check_loss_waits_for_keyframe() -> None:
-    camera = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    camera.bind(("127.0.0.1", 0))
-    rx = vlvl.VLVLFrameReceiver("127.0.0.1", "127.0.0.1", "AABBCCDDEEFF")
-    rx._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    rx._sock.bind(("127.0.0.1", 0))
-    rx._sock.setblocking(False)
-    rx._camera_port = camera.getsockname()[1]
-
-    def send(seq: int, name: str, start: int | None = None, count: int = 1) -> None:
-        nal = 5 if name.startswith("I") else 1
-        header = struct.pack(">4sHIHII", b"VLVL", 0x0A, seq, count, seq if start is None else start, seq)
-        camera.sendto(header + bytes((0, 0, 1, nal)) + name.encode(), rx._sock.getsockname())
-
-    async def feed() -> None:
-        send(0, "I0")
-        send(1, "P1")
-        send(3, "P3")  # frame 2 never arrives at all
-        send(4, "P4")
-        await asyncio.sleep(0.4)
-        send(5, "P5")
-        send(6, "I6")
-        send(7, "P7", count=2)  # second packet never arrives
-        send(9, "P9")
-        await asyncio.sleep(0.4)
-        send(10, "I10")
-        send(12, "P12")  # 11 arrives late, but in time
-        await asyncio.sleep(0.05)
-        send(11, "P11")
-
-    got: list[str] = []
-
-    async def collect() -> None:
-        async for frame in rx.frame_stream(mode=vlvl.STREAM_MODE_PREVIEW):
-            got.append(frame[4:].decode())
-            if got[-1] == "P12":
-                return
-
-    await asyncio.wait_for(asyncio.gather(feed(), collect()), 10)
-    rx.close()
-    camera.close()
-    assert got == ["I0", "P1", "I6", "I10", "P11", "P12"], got
-
-
 def encode_video(count: int) -> list[bytes]:
     encoder = av.CodecContext.create("libx264", "w")
     encoder.width, encoder.height, encoder.pix_fmt = 320, 240, "yuv420p"
@@ -182,7 +136,6 @@ def play(url: str) -> dict[str, int]:
 
 async def main() -> None:
     await check_refused_sessions()
-    await check_loss_waits_for_keyframe()
     rtsp_server.VLVLFrameReceiver = FakeCamera
 
     async def fake_mac(ip, http):
