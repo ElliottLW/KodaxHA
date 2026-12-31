@@ -5,11 +5,14 @@
 <h1 align="center">KodaxHA</h1>
 
 <p align="center">
-  Kodak Smart Home cameras in Home Assistant, over your local network.<br>
-  No cloud, no account, no subscription.
+  Keep your Kodak Smart Home cameras working in Home Assistant after Kodak's cloud shut down.<br>
+  Local network only. No account, no subscription.
 </p>
 
-Kodak discontinued the cloud service for these cameras. This custom integration talks to them directly.
+<p align="center">
+  <a href="https://github.com/ElliottLW/KodaxHA/releases/latest"><img src="https://img.shields.io/github/v/release/ElliottLW/KodaxHA" alt="Latest release"></a>
+  <a href="LICENSE.md"><img src="https://img.shields.io/badge/licence-PolyForm%20Noncommercial-blue" alt="Licence: PolyForm Noncommercial"></a>
+</p>
 
 ## Features
 
@@ -23,26 +26,34 @@ Motion zones, a backup Wi-Fi network and first-time setup of a new camera are in
 
 ## Requirements
 
-- Home Assistant 2024.1.0 or newer (the icon shows from 2026.3)
+- Home Assistant 2024.1.0 or newer
 - A Kodak Smart Home camera (W101, W121, etc.)
 - Home Assistant and the camera on the same subnet
 - `ffmpeg` for snapshots (already included in Home Assistant OS)
 
 ## Installation
 
-### HACS (recommended)
+### Marketplace (recommended)
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=ElliottLW&repository=KodaxHA&category=integration)
+[![Open your Home Assistant instance and open a repository in the Home Assistant Marketplace.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=ElliottLW&repository=KodaxHA&category=integration)
 
-1. Click the button above, or in HACS open **⋮ → Custom repositories** and add `https://github.com/ElliottLW/KodaxHA` as an **Integration**.
-2. Search for **KodaxHA** and click **Download**.
+On Home Assistant 2026.11 or newer:
+
+1. Click the button above, or go to **Settings → Marketplace → Add from link** and enter `https://github.com/ElliottLW/KodaxHA`.
+2. Open **KodaxHA** and select **Install**.
 3. Restart Home Assistant.
+
+On 2026.10 or older, use [HACS](https://hacs.xyz): add the same address under **⋮ → Custom repositories** as an **Integration**, then download it.
 
 ### Manual
 
 Copy `custom_components/kodaxha/` into the `custom_components` folder of your Home Assistant config directory, then restart.
 
 ## Setup
+
+[![Add KodaxHA to Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=kodaxha)
+
+After installing, click the button above, or start at step 1. Then continue with steps 2 and 3.
 
 1. Go to **Settings → Devices & services → Add integration → KodaxHA**.
 2. Enter the camera's local IP address. A DHCP reservation in your router stops it changing.
@@ -65,9 +76,7 @@ It shows the live image, battery, Wi-Fi, temperature, humidity and SD usage, plu
 
 ### Live view and sound
 
-The integration runs a small RTSP server on `localhost` that converts the camera's own protocol, so Home Assistant can play it. Video and audio are not transcoded. [CAMERA_API.md](CAMERA_API.md) describes the protocol.
-
-Sound is G.722. You hear it in Home Assistant's WebRTC view or VLC, but not in the HLS fallback, which plays video only.
+Sound is G.722. You hear it in Home Assistant's WebRTC view or VLC, but not in the HLS fallback, which plays video only. [CAMERA_API.md](CAMERA_API.md) describes how the stream works.
 
 ### Video quality
 
@@ -85,20 +94,7 @@ Each press of a **Move** button is one short movement. There are no software end
 
 ### HomeKit
 
-- **Through Home Assistant (easiest):** add the **HomeKit Bridge** integration and include the camera.
-- **Through Homebridge:** point [homebridge-camera-ffmpeg](https://github.com/homebridge-plugins/homebridge-camera-ffmpeg) at the RTSP URL. It only accepts connections from the same machine, so Homebridge must run there. The URL is logged at info level as `RTSP server started at rtsp://127.0.0.1:…`.
-
-```json
-{
-  "name": "Kodak Camera",
-  "videoConfig": {
-    "source": "-i rtsp://127.0.0.1:PORT/",
-    "maxFPS": 15,
-    "maxBitrate": 600,
-    "vcodec": "copy"
-  }
-}
-```
+Add Home Assistant's **HomeKit Bridge** integration and include the camera.
 
 ## Entities
 
