@@ -134,6 +134,8 @@ Add Home Assistant's **HomeKit Bridge** integration and include the camera.
 
 **Live view won't start.** Close other apps viewing the camera. If it still fails, power the camera off and on.
 
+**Live view is choppy or stalls in Apple Home.** Open the camera's HomeKit entry, select **Configure**, and at the camera step untick the camera under **Cameras that support native H.264 streams**. Home Assistant then re-encodes the video, which uses more CPU while someone is watching.
+
 **Snapshots are blank.** Install `ffmpeg` on the Home Assistant host, or set a snapshot URL under **Configure**.
 
 **"No entities found" in the card.** Check **Settings → System → Logs** for `kodaxha`.
